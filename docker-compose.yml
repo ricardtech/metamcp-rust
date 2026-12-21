@@ -1,0 +1,17 @@
+services:
+  metamcp:
+    build: .
+    image: alaxricard/metamcp-rust:1.0.0
+    container_name: metamcp-rust
+    restart: unless-stopped
+    ports:
+      - "${PORT:-12008}:12008"
+    environment:
+      - PORT=${PORT:-12008}
+      - HOST=${HOST:-0.0.0.0}
+      - DATA_DIR=/app/data
+      - PUBLIC_DIR=/app/public
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN}
+      - MCP_SERVERS_JSON=${MCP_SERVERS_JSON:-[]}
+    volumes:
+      - ./data:/app/data

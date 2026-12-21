@@ -1,0 +1,4 @@
+target/
+data/
+.env
+frontend/node_modules/

@@ -1,0 +1,97 @@
+mod db;
+mod gateway;
+mod models;
+mod routes;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tracing_subscriber::EnvFilter;
+
+use crate::db::DbService;
+use crate::gateway::McpGateway;
+use crate::routes::{build_router, AppState};
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12008);
+    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let data_dir = PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
+    let public_dir =
+        PathBuf::from(std::env::var("PUBLIC_DIR").unwrap_or_else(|_| "./public".to_string()));
+    let auth_token = std::env::var("MCP_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let db = Arc::new(
+        DbService::open(&data_dir.join("metamcp.sqlite")).expect("Falha ao abrir metamcp.sqlite"),
+    );
+    db.seed_from_env_if_empty();
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("Falha ao criar Reqwest client");
+
+    let gateway = Arc::new(McpGateway::new(Arc::clone(&db), http));
+
+    let gw_bg = Arc::clone(&gateway);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            gw_bg.refresh_all().await;
+        }
+    });
+
+    let state = AppState {
+        db,
+        gateway,
+        auth_token,
+        public_dir: public_dir.clone(),
+        started_at: Instant::now(),
+    };
+
+    let app = build_router(state, &public_dir);
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .expect("Falha ao abrir porta TCP");
+
+    tracing::info!("MetaMCP Rust Gateway rodando em http://{addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Erro fatal no servidor HTTP");
+}
