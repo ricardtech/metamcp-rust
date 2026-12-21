@@ -17,6 +17,7 @@ struct RegistryState {
     tool_index: HashMap<String, (String, String)>, // namespaced_name -> (server_id, original_name)
     servers_by_id: HashMap<String, McpServerConfig>,
     health: HashMap<String, ServerHealthStatus>,
+    api_keys: Vec<String>,
 }
 
 pub struct McpGateway {
@@ -35,7 +36,7 @@ impl McpGateway {
     }
 
     pub async fn refresh_all(&self) {
-        let servers = self.db.list_servers();
+        let (servers, api_keys) = tokio::join!(self.db.list_servers(), self.db.list_active_api_keys());
         let mut join_set = JoinSet::new();
 
         for srv in servers.iter().filter(|s| s.enabled).cloned() {
@@ -143,7 +144,22 @@ impl McpGateway {
             guard.tool_index = next_index;
             guard.servers_by_id = next_servers;
             guard.health = next_health;
+            guard.api_keys = api_keys;
         }
+    }
+
+    pub fn is_valid_api_key(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        let Ok(guard) = self.state.read() else {
+            return false;
+        };
+        guard.api_keys.iter().any(|k| {
+            let kb = k.as_bytes();
+            let cb = candidate.as_bytes();
+            kb.len() == cb.len() && subtle::ConstantTimeEq::ct_eq(kb, cb).into()
+        })
     }
 
     pub fn list_cached_tools(&self) -> Vec<CachedTool> {
@@ -153,8 +169,8 @@ impl McpGateway {
             .unwrap_or_default()
     }
 
-    pub fn list_server_statuses(&self) -> Vec<ServerHealthStatus> {
-        let servers = self.db.list_servers();
+    pub async fn list_server_statuses(&self) -> Vec<ServerHealthStatus> {
+        let servers = self.db.list_servers().await;
         let guard = self.state.read().ok();
         servers
             .into_iter()
@@ -382,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn initialize_returns_mcp_capabilities() {
-        let db = Arc::new(DbService::open(std::path::Path::new(":memory:")).unwrap());
+        let db = Arc::new(DbService::open_sqlite_only(std::path::Path::new(":memory:")).unwrap());
         let gw = McpGateway::new(db, reqwest::Client::new());
         let resp = gw
             .handle_rpc(JsonRpcRequest {

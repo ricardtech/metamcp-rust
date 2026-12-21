@@ -55,7 +55,9 @@ async fn main() {
         .filter(|s| !s.is_empty());
 
     let db = Arc::new(
-        DbService::open(&data_dir.join("metamcp.sqlite")).expect("Falha ao abrir metamcp.sqlite"),
+        DbService::connect(&data_dir.join("metamcp.sqlite"))
+            .await
+            .expect("Falha ao inicializar banco de dados"),
     );
     db.seed_from_env_if_empty();
 

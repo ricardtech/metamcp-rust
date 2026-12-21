@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.1.0] - 21/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **1.361 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.html` · `1` `.vue`).
+
+### Adicionado
+- **Suporte Drop-in ao PostgreSQL do MetaMCP (`tokio-postgres 0.7`, `src/db.rs`):**
+  - Lê automaticamente `DATABASE_URL` (ou `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`) para conectar diretamente ao PostgreSQL existente em produção, sem recadastrar servidores nem API keys (**zero downtime**).
+  - Consulta `mcp_servers` + `namespace_server_mappings` (`ACTIVE`/`INACTIVE`) e valida `x-mcp-token` / `Authorization: Bearer` contra as chaves ativas de `api_keys` (com `subtle::ConstantTimeEq`).
+  - Adicionada rota `/metamcp/{endpoint}/mcp` além de `/mcp` para compatibilidade total com clientes existentes.
+- **Docker Hub & Testes:**
+  - `cargo test` no `srv01br` (**1 passed, 0 failed**).
+  - Imagem `alaxricard/metamcp-rust:1.1.0` (`:latest`) publicada no Docker Hub (`sha256:e51c9e452a56943bc2d42a28fa1dd3d3c063a52d5962216648580341a5896f61`).
+
 ## [1.0.0] - 21/12/2026
 
 ### 📊 Métricas de Código

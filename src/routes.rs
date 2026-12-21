@@ -41,7 +41,8 @@ async fn mcp_auth_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, Response> {
-    if let Some(expected) = state.auth_token.as_deref().filter(|s| !s.is_empty()) {
+    let has_db_keys = state.db.is_postgres();
+    if state.auth_token.is_some() || has_db_keys {
         let header_tok = req
             .headers()
             .get("x-mcp-token")
@@ -56,7 +57,15 @@ async fn mcp_auth_middleware(
             })
             .unwrap_or_default();
 
-        if !ct_eq(header_tok, expected) {
+        let env_ok = state
+            .auth_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|expected| ct_eq(header_tok, expected))
+            .unwrap_or(false);
+        let db_ok = state.gateway.is_valid_api_key(header_tok);
+
+        if !env_ok && !db_ok {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": "Token MCP inválido ou ausente" })),
@@ -92,7 +101,7 @@ async fn mcp_delete_handler() -> impl IntoResponse {
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let servers = state.gateway.list_server_statuses();
+    let servers = state.gateway.list_server_statuses().await;
     let healthy_count = servers.iter().filter(|s| s.healthy).count();
     let tools_count = state.gateway.list_cached_tools().len();
     Json(serde_json::json!({
@@ -106,7 +115,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn servers_list_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.gateway.list_server_statuses())
+    Json(state.gateway.list_server_statuses().await)
 }
 
 async fn servers_upsert_handler(
@@ -119,14 +128,14 @@ async fn servers_upsert_handler(
             Json(serde_json::json!({ "error": "id, namespace e url são obrigatórios" })),
         );
     }
-    match state.db.upsert_server(&srv) {
+    match state.db.upsert_server(&srv).await {
         Ok(()) => {
             state.gateway.refresh_all().await;
             (StatusCode::OK, Json(serde_json::json!({ "success": true })))
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
+            Json(serde_json::json!({ "error": err })),
         ),
     }
 }
@@ -141,7 +150,7 @@ async fn servers_toggle_handler(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ToggleBody>,
 ) -> impl IntoResponse {
-    let ok = state.db.set_enabled(&id, body.enabled);
+    let ok = state.db.set_enabled(&id, body.enabled).await;
     if ok {
         state.gateway.refresh_all().await;
     }
@@ -152,7 +161,7 @@ async fn servers_delete_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let ok = state.db.delete_server(&id);
+    let ok = state.db.delete_server(&id).await;
     if ok {
         state.gateway.refresh_all().await;
     }
@@ -183,6 +192,12 @@ pub fn build_router(state: AppState, public_dir: &Path) -> Router {
     let mcp_routes = Router::new()
         .route(
             "/mcp",
+            post(mcp_post_handler)
+                .get(mcp_get_handler)
+                .delete(mcp_delete_handler),
+        )
+        .route(
+            "/metamcp/{endpoint}/mcp",
             post(mcp_post_handler)
                 .get(mcp_get_handler)
                 .delete(mcp_delete_handler),

@@ -1,6 +1,6 @@
-# MetaMCP Rust Gateway `v1.0.0`
+# MetaMCP Rust Gateway `v1.1.0`
 
-Agregador MCP Streamable HTTP (`POST/GET/DELETE /mcp`) de alta performance em **Rust (`Axum 0.8 + Tokio + Reqwest + SQLite rusqlite`)** com **UI estática em Vue 3 + Tailwind CSS v4**, projetado para substituir o `MetaMCP` (`Next.js + Node.js`, `428,6 MiB`) com consumo de **`~15–20 MB RAM`**.
+Agregador MCP Streamable HTTP (`POST/GET/DELETE /mcp` e `/metamcp/{endpoint}/mcp`) de alta performance em **Rust (`Axum 0.8 + Tokio + Reqwest + tokio-postgres / SQLite`)** com **UI estática em Vue 3 + Tailwind CSS v4**, compatível *drop-in* com o banco PostgreSQL e `.env` do `MetaMCP` oficial (`428,6 MiB` → **`~15–20 MB RAM`**).
 
 ## 🚀 Recursos
 
