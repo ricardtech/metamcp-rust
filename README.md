@@ -1,5 +1,13 @@
 # MetaMCP Rust Gateway `v1.1.2`
 
+<!-- ricardtech-metrics:start -->
+<p align="center">
+  <a href="https://github.com/alaxricardsilva/ricardtech-metrics">
+    <img src="https://raw.githubusercontent.com/alaxricardsilva/ricardtech-metrics/main/charts/metamcp-rust.svg" alt="Métricas do Repositório" />
+  </a>
+</p>
+<!-- ricardtech-metrics:end -->
+
 Agregador MCP Streamable HTTP (`POST/GET/DELETE /mcp` e `/metamcp/{endpoint}/mcp`) de alta performance em **Rust (`Axum 0.8 + Tokio + Reqwest + tokio-postgres / SQLite`)** com **UI estática em Vue 3 + Tailwind CSS v4**, compatível *drop-in* com o banco PostgreSQL (`users`, `accounts`, `mcp_servers`, `api_keys`) e `.env` do `MetaMCP` oficial (`428,6 MiB` → **`~15–20 MB RAM`**).
 
 ## 🚀 Recursos
