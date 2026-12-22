@@ -604,10 +604,25 @@ struct UpstreamTool {
     input_schema: Box<serde_json::value::RawValue>,
 }
 
+fn is_self_loop_url(raw_url: &str) -> bool {
+    let lower = raw_url.trim().to_ascii_lowercase();
+    if let Ok(app_url) = std::env::var("APP_URL") {
+        let base = app_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !base.is_empty() && lower.starts_with(&base) {
+            return true;
+        }
+    }
+    lower.contains("://127.0.0.1:12008")
+        || lower.contains("://localhost:12008")
+        || lower.contains("://metamcp:12008")
+        || lower.contains("/metamcp/")
+}
+
 fn apply_server_headers(
     mut req: reqwest::RequestBuilder,
     srv: &McpServerConfig,
 ) -> reqwest::RequestBuilder {
+    req = req.header("X-MetaMCP-Hop", "1");
     let mut has_explicit_auth = false;
     for (k, v) in &srv.headers {
         if k.eq_ignore_ascii_case("authorization") {
@@ -719,6 +734,9 @@ async fn fetch_upstream_tools(
     client: &reqwest::Client,
     srv: &McpServerConfig,
 ) -> Result<Vec<UpstreamTool>, String> {
+    if is_self_loop_url(&srv.url) {
+        return Err("Loop recursivo bloqueado: URL aponta para o próprio MetaMCP".to_string());
+    }
     let payload = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,

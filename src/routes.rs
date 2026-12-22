@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -205,17 +205,41 @@ async fn auth_login_handler(
 
 async fn mcp_post_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    Json(state.gateway.handle_rpc(req, None).await)
+    if headers.contains_key("x-metamcp-hop") {
+        return (
+            StatusCode::LOOP_DETECTED,
+            Json(crate::models::JsonRpcResponse::err(
+                req.id,
+                -32004,
+                "Loop recursivo bloqueado (X-MetaMCP-Hop)",
+            )),
+        )
+            .into_response();
+    }
+    Json(state.gateway.handle_rpc(req, None).await).into_response()
 }
 
 async fn mcp_endpoint_post_handler(
     State(state): State<AppState>,
     AxumPath(endpoint): AxumPath<String>,
+    headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    Json(state.gateway.handle_rpc(req, Some(&endpoint)).await)
+    if headers.contains_key("x-metamcp-hop") {
+        return (
+            StatusCode::LOOP_DETECTED,
+            Json(crate::models::JsonRpcResponse::err(
+                req.id,
+                -32004,
+                "Loop recursivo bloqueado (X-MetaMCP-Hop)",
+            )),
+        )
+            .into_response();
+    }
+    Json(state.gateway.handle_rpc(req, Some(&endpoint)).await).into_response()
 }
 
 async fn mcp_get_handler() -> impl IntoResponse {

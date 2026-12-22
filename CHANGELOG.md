@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.3.2] - 22/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **4.416 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+
+### Corrigido (Segurança & Estabilidade)
+- **Bloqueio Definitivo de Loop Recursivo (`os error 24: Too many open files` & pico `1.80 GB` RSS):**
+  - **Causa Raiz:** O servidor `mcp-centralizado-endpoint` apontava para o próprio endpoint do MetaMCP (`https://mcp.ricardtech.top/metamcp/mcp-centralizado/mcp`), gerando tempestade recursiva de requisições HTTP a cada ciclo de `refresh_all()` (30 min), esgotando os `1024` file descriptors e elevando o `VmHWM` para `1.80 GB`.
+  - **Solução (`src/gateway.rs`, `src/routes.rs`):** Adicionada detecção estática `is_self_loop_url` (bloqueia `APP_URL`, `/metamcp/` e loopback `127.0.0.1:12008`/`localhost:12008`/`metamcp:12008` antes de abrir socket) + cabeçalho de proteção `X-MetaMCP-Hop: 1` com resposta `408/508 Loop Detected` em `/mcp` e `/metamcp/{endpoint}/mcp`.
+
 ## [1.3.1] - 22/12/2026
 
 ### 📊 Métricas de Código
