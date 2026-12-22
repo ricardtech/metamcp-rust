@@ -1,15 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::task::JoinSet;
 
 use crate::db::DbService;
 use crate::models::{
-    CachedTool, JsonRpcRequest, JsonRpcResponse, McpServerConfig, ServerHealthStatus,
+    CachedTool, CallLogEntry, JsonRpcRequest, JsonRpcResponse, McpServerConfig, ServerHealthStatus,
+    ServerTestResult,
 };
 
 const MAX_CIRCUIT_FAILURES: u32 = 3;
+const MAX_CALL_LOGS: usize = 100;
 
 #[derive(Default)]
 struct RegistryState {
@@ -18,12 +21,15 @@ struct RegistryState {
     servers_by_id: HashMap<String, McpServerConfig>,
     health: HashMap<String, ServerHealthStatus>,
     api_keys: Vec<String>,
+    disabled_tools: HashSet<String>,
+    call_logs: VecDeque<CallLogEntry>,
 }
 
 pub struct McpGateway {
     db: Arc<DbService>,
     http: reqwest::Client,
     state: RwLock<RegistryState>,
+    log_seq: AtomicU64,
 }
 
 impl McpGateway {
@@ -32,11 +38,16 @@ impl McpGateway {
             db,
             http,
             state: RwLock::new(RegistryState::default()),
+            log_seq: AtomicU64::new(1),
         }
     }
 
     pub async fn refresh_all(&self) {
-        let (servers, api_keys) = tokio::join!(self.db.list_servers(), self.db.list_active_api_keys());
+        let (servers, api_keys, disabled_tools) = tokio::join!(
+            self.db.list_servers(),
+            self.db.list_active_api_keys(),
+            self.db.list_disabled_tools()
+        );
         let mut join_set = JoinSet::new();
 
         for srv in servers.iter().filter(|s| s.enabled).cloned() {
@@ -57,19 +68,7 @@ impl McpGateway {
             if !srv.enabled {
                 next_health.insert(
                     srv.id.clone(),
-                    ServerHealthStatus {
-                        id: srv.id.clone(),
-                        name: srv.name.clone(),
-                        namespace: srv.namespace.clone(),
-                        url: srv.url.clone(),
-                        transport: srv.transport.clone(),
-                        enabled: false,
-                        timeout_ms: srv.timeout_ms,
-                        healthy: false,
-                        consecutive_failures: 0,
-                        tools_count: 0,
-                        last_error: Some("Desativado".to_string()),
-                    },
+                    build_health_status(srv, false, 0, 0, Some("Desativado".to_string())),
                 );
             }
         }
@@ -81,6 +80,7 @@ impl McpGateway {
                         let count = upstream_tools.len();
                         for t in upstream_tools {
                             let namespaced = format!("{}__{}", srv.namespace, t.name);
+                            let is_enabled = !disabled_tools.contains(&namespaced);
                             next_index.insert(
                                 namespaced.clone(),
                                 (srv.id.clone(), t.name.clone()),
@@ -92,23 +92,12 @@ impl McpGateway {
                                 name: namespaced,
                                 description: t.description,
                                 input_schema: t.input_schema,
+                                enabled: is_enabled,
                             });
                         }
                         next_health.insert(
                             srv.id.clone(),
-                            ServerHealthStatus {
-                                id: srv.id,
-                                name: srv.name,
-                                namespace: srv.namespace,
-                                url: srv.url,
-                                transport: srv.transport,
-                                enabled: true,
-                                timeout_ms: srv.timeout_ms,
-                                healthy: true,
-                                consecutive_failures: 0,
-                                tools_count: count,
-                                last_error: None,
-                            },
+                            build_health_status(&srv, true, 0, count, None),
                         );
                     }
                     Err(err) => {
@@ -120,24 +109,20 @@ impl McpGateway {
                             .unwrap_or(0);
                         next_health.insert(
                             srv.id.clone(),
-                            ServerHealthStatus {
-                                id: srv.id,
-                                name: srv.name,
-                                namespace: srv.namespace,
-                                url: srv.url,
-                                transport: srv.transport,
-                                enabled: true,
-                                timeout_ms: srv.timeout_ms,
-                                healthy: false,
-                                consecutive_failures: prev_failures.saturating_add(1),
-                                tools_count: 0,
-                                last_error: Some(err),
-                            },
+                            build_health_status(
+                                &srv,
+                                false,
+                                prev_failures.saturating_add(1),
+                                0,
+                                Some(err),
+                            ),
                         );
                     }
                 }
             }
         }
+
+        next_tools.sort_by(|a, b| a.name.cmp(&b.name));
 
         if let Ok(mut guard) = self.state.write() {
             guard.tools = next_tools;
@@ -145,63 +130,181 @@ impl McpGateway {
             guard.servers_by_id = next_servers;
             guard.health = next_health;
             guard.api_keys = api_keys;
+            guard.disabled_tools = disabled_tools;
         }
     }
 
-    pub fn is_valid_api_key(&self, candidate: &str) -> bool {
-        if candidate.is_empty() {
+    pub async fn test_server(&self, id: &str) -> Result<ServerTestResult, String> {
+        let srv = {
+            let guard = self.state.read().map_err(|_| "lock error".to_string())?;
+            guard.servers_by_id.get(id).cloned()
+        };
+        let srv = match srv {
+            Some(s) => s,
+            None => self
+                .db
+                .list_servers()
+                .await
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| "Servidor não encontrado".to_string())?,
+        };
+
+        let start = Instant::now();
+        match fetch_upstream_tools(&self.http, &srv).await {
+            Ok(tools) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
+                Ok(ServerTestResult {
+                    ok: true,
+                    latency_ms,
+                    tools_count: names.len(),
+                    tools: names,
+                    error: None,
+                })
+            }
+            Err(err) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                Ok(ServerTestResult {
+                    ok: false,
+                    latency_ms,
+                    tools_count: 0,
+                    tools: Vec::new(),
+                    error: Some(err),
+                })
+            }
+        }
+    }
+
+    pub fn is_valid_api_key(&self, token: &str) -> bool {
+        if token.is_empty() {
             return false;
         }
         let Ok(guard) = self.state.read() else {
             return false;
         };
-        guard.api_keys.iter().any(|k| {
-            let kb = k.as_bytes();
-            let cb = candidate.as_bytes();
-            kb.len() == cb.len() && subtle::ConstantTimeEq::ct_eq(kb, cb).into()
-        })
+        guard.api_keys.iter().any(|k| k == token)
+    }
+
+    pub async fn list_server_statuses(&self) -> Vec<ServerHealthStatus> {
+        let cached = self
+            .state
+            .read()
+            .map(|g| {
+                let mut list: Vec<_> = g.health.values().cloned().collect();
+                list.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+                list
+            })
+            .unwrap_or_default();
+
+        if !cached.is_empty() {
+            return cached;
+        }
+
+        self.db
+            .list_servers()
+            .await
+            .into_iter()
+            .map(|s| {
+                build_health_status(
+                    &s,
+                    false,
+                    0,
+                    0,
+                    Some("Aguardando sincronização".to_string()),
+                )
+            })
+            .collect()
     }
 
     pub fn list_cached_tools(&self) -> Vec<CachedTool> {
         self.state
             .read()
-            .map(|st| st.tools.clone())
+            .map(|g| g.tools.clone())
             .unwrap_or_default()
     }
 
-    pub async fn list_server_statuses(&self) -> Vec<ServerHealthStatus> {
-        let servers = self.db.list_servers().await;
-        let guard = self.state.read().ok();
-        servers
-            .into_iter()
-            .map(|srv| {
-                if let Some(st) = guard.as_ref().and_then(|g| g.health.get(&srv.id)) {
-                    st.clone()
-                } else {
-                    ServerHealthStatus {
-                        id: srv.id,
-                        name: srv.name,
-                        namespace: srv.namespace,
-                        url: srv.url,
-                        transport: srv.transport,
-                        enabled: srv.enabled,
-                        timeout_ms: srv.timeout_ms,
-                        healthy: false,
-                        consecutive_failures: 0,
-                        tools_count: 0,
-                        last_error: None,
-                    }
-                }
-            })
-            .collect()
+    pub fn list_call_logs(&self) -> Vec<CallLogEntry> {
+        self.state
+            .read()
+            .map(|g| g.call_logs.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
-    pub async fn handle_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+    fn record_log(&self, server_name: &str, tool_name: &str, latency_ms: u64, ok: bool, error: Option<String>) {
+        let id = self.log_seq.fetch_add(1, Ordering::Relaxed);
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let entry = CallLogEntry {
+            id,
+            timestamp: secs.to_string(),
+            server_name: server_name.to_string(),
+            tool_name: tool_name.to_string(),
+            latency_ms,
+            ok,
+            error,
+        };
+        if let Ok(mut guard) = self.state.write() {
+            guard.call_logs.push_front(entry);
+            while guard.call_logs.len() > MAX_CALL_LOGS {
+                guard.call_logs.pop_back();
+            }
+        }
+    }
+
+    pub async fn call_tool_direct(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let target = {
+            let Ok(guard) = self.state.read() else {
+                return Err("Erro interno de leitura do cache".to_string());
+            };
+            guard.tool_index.get(tool_name).and_then(|(sid, orig)| {
+                let srv = guard.servers_by_id.get(sid)?.clone();
+                Some((srv, orig.clone()))
+            })
+        };
+        let Some((srv, orig_name)) = target else {
+            return Err(format!("Ferramenta não encontrada: {tool_name}"));
+        };
+        let start = Instant::now();
+        match call_upstream_tool(&self.http, &srv, &orig_name, arguments).await {
+            Ok(res) => {
+                self.record_log(&srv.name, tool_name, start.elapsed().as_millis() as u64, true, None);
+                Ok(res)
+            }
+            Err(err) => {
+                self.record_log(
+                    &srv.name,
+                    tool_name,
+                    start.elapsed().as_millis() as u64,
+                    false,
+                    Some(err.clone()),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn handle_rpc(
+        &self,
+        req: JsonRpcRequest,
+        endpoint_filter: Option<&str>,
+    ) -> JsonRpcResponse {
+        let allowed_server_ids = match endpoint_filter {
+            Some(ep) if !ep.trim().is_empty() => self.db.resolve_endpoint_server_ids(ep).await,
+            _ => None,
+        };
+
         match req.method.as_str() {
             "initialize" => JsonRpcResponse::ok(
                 req.id,
                 serde_json::json!({
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": "2024-11-05",
                     "capabilities": {
                         "tools": { "listChanged": true }
                     },
@@ -215,23 +318,40 @@ impl McpGateway {
                 JsonRpcResponse::ok(req.id, serde_json::json!({}))
             }
             "tools/list" => {
-                let tools = self.list_cached_tools();
-                let wire_tools: Vec<serde_json::Value> = tools
+                let tools: Vec<_> = self
+                    .list_cached_tools()
                     .into_iter()
+                    .filter(|t| t.enabled)
+                    .filter(|t| {
+                        allowed_server_ids
+                            .as_ref()
+                            .map(|ids| ids.contains(&t.server_id))
+                            .unwrap_or(true)
+                    })
                     .map(|t| {
                         serde_json::json!({
                             "name": t.name,
                             "description": t.description.unwrap_or_default(),
-                            "inputSchema": t.input_schema,
+                            "inputSchema": t.input_schema
                         })
                     })
                     .collect();
-                JsonRpcResponse::ok(req.id, serde_json::json!({ "tools": wire_tools }))
+                JsonRpcResponse::ok(req.id, serde_json::json!({ "tools": tools }))
             }
             "tools/call" => {
-                let Some(tool_name) = req.params.get("name").and_then(|v| v.as_str()) else {
-                    return JsonRpcResponse::err(req.id, -32602, "Parâmetro 'name' obrigatório");
+                let Some(tool_name) = req
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                else {
+                    return JsonRpcResponse::err(
+                        req.id,
+                        -32602,
+                        "Parâmetro 'name' ausente em tools/call",
+                    );
                 };
+
                 let args = req
                     .params
                     .get("arguments")
@@ -239,16 +359,28 @@ impl McpGateway {
                     .unwrap_or_else(|| serde_json::json!({}));
 
                 let target = {
-                    let guard = self.state.read().ok();
-                    guard.and_then(|g| {
-                        let (srv_id, orig) = g.tool_index.get(tool_name)?.clone();
-                        let srv = g.servers_by_id.get(&srv_id)?.clone();
-                        let failures = g
+                    let Ok(guard) = self.state.read() else {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            -32603,
+                            "Erro interno de leitura do cache",
+                        );
+                    };
+                    if guard.disabled_tools.contains(&tool_name) {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            -32003,
+                            format!("Ferramenta '{tool_name}' está desativada"),
+                        );
+                    }
+                    guard.tool_index.get(&tool_name).and_then(|(sid, orig)| {
+                        let srv = guard.servers_by_id.get(sid)?.clone();
+                        let failures = guard
                             .health
-                            .get(&srv_id)
+                            .get(sid)
                             .map(|h| h.consecutive_failures)
                             .unwrap_or(0);
-                        Some((srv, orig, failures))
+                        Some((srv, orig.clone(), failures))
                     })
                 };
 
@@ -259,6 +391,16 @@ impl McpGateway {
                         format!("Ferramenta não encontrada: {tool_name}"),
                     );
                 };
+
+                if let Some(ref allowed) = allowed_server_ids {
+                    if !allowed.contains(&srv.id) {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            -32601,
+                            format!("Ferramenta '{tool_name}' não pertence a este endpoint"),
+                        );
+                    }
+                }
 
                 if !srv.enabled {
                     return JsonRpcResponse::err(
@@ -279,9 +421,28 @@ impl McpGateway {
                     );
                 }
 
+                let start = Instant::now();
                 match call_upstream_tool(&self.http, &srv, &orig_name, args).await {
-                    Ok(res) => JsonRpcResponse::ok(req.id, res),
-                    Err(err) => JsonRpcResponse::err(req.id, -32000, err),
+                    Ok(res) => {
+                        self.record_log(
+                            &srv.name,
+                            &tool_name,
+                            start.elapsed().as_millis() as u64,
+                            true,
+                            None,
+                        );
+                        JsonRpcResponse::ok(req.id, res)
+                    }
+                    Err(err) => {
+                        self.record_log(
+                            &srv.name,
+                            &tool_name,
+                            start.elapsed().as_millis() as u64,
+                            false,
+                            Some(err.clone()),
+                        );
+                        JsonRpcResponse::err(req.id, -32000, err)
+                    }
                 }
             }
             other => JsonRpcResponse::err(req.id, -32601, format!("Método não suportado: {other}")),
@@ -289,10 +450,148 @@ impl McpGateway {
     }
 }
 
+fn build_health_status(
+    srv: &McpServerConfig,
+    healthy: bool,
+    consecutive_failures: u32,
+    tools_count: usize,
+    last_error: Option<String>,
+) -> ServerHealthStatus {
+    let mut header_keys: Vec<String> = srv.headers.keys().cloned().collect();
+    header_keys.sort();
+    ServerHealthStatus {
+        id: srv.id.clone(),
+        name: srv.name.clone(),
+        namespace: srv.namespace.clone(),
+        url: srv.url.clone(),
+        transport: srv.transport.clone(),
+        enabled: srv.enabled,
+        timeout_ms: srv.timeout_ms,
+        healthy,
+        consecutive_failures,
+        tools_count,
+        last_error,
+        has_bearer: srv.auth_header.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        has_oauth: srv.has_oauth,
+        header_keys,
+    }
+}
+
 struct UpstreamTool {
     name: String,
     description: Option<String>,
     input_schema: serde_json::Value,
+}
+
+fn apply_server_headers(
+    mut req: reqwest::RequestBuilder,
+    srv: &McpServerConfig,
+) -> reqwest::RequestBuilder {
+    let mut has_explicit_auth = false;
+    for (k, v) in &srv.headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            has_explicit_auth = true;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !has_explicit_auth {
+        if let Some(auth) = srv.auth_header.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.header("Authorization", auth);
+        }
+    }
+    req
+}
+
+fn parse_mcp_jsonrpc_body(raw_text: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("Resposta vazia do servidor MCP".to_string());
+    }
+    if let Ok(direct) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Ok(direct);
+    }
+    // Suporte a Streamable HTTP via SSE (text/event-stream)
+    let mut last_json: Option<serde_json::Value> = None;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if let Some(data) = line.strip_prefix("data:") {
+            let payload = data.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                if val.get("result").is_some() || val.get("error").is_some() {
+                    return Ok(val);
+                }
+                last_json = Some(val);
+            }
+        }
+    }
+    last_json.ok_or_else(|| {
+        let preview: String = trimmed.chars().take(120).collect();
+        format!("Resposta não-JSON do upstream: {preview}")
+    })
+}
+
+async fn send_jsonrpc_with_session(
+    client: &reqwest::Client,
+    srv: &McpServerConfig,
+    payload: &serde_json::Value,
+    session_id: Option<&str>,
+) -> Result<(serde_json::Value, Option<String>), (Option<u16>, String)> {
+    let mut req = client
+        .post(&srv.url)
+        .timeout(Duration::from_millis(srv.timeout_ms.max(1000)))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    req = apply_server_headers(req, srv).json(payload);
+
+    let res = req.send().await.map_err(|e| (None, format!("Rede: {e}")))?;
+    let status = res.status();
+    let next_sid = res
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    if !status.is_success() {
+        return Err((Some(status.as_u16()), format!("HTTP {}", status.as_u16())));
+    }
+
+    let text = res.text().await.map_err(|e| (None, format!("Leitura: {e}")))?;
+    let parsed = parse_mcp_jsonrpc_body(&text).map_err(|e| (Some(status.as_u16()), e))?;
+    Ok((parsed, next_sid))
+}
+
+async fn initialize_session(
+    client: &reqwest::Client,
+    srv: &McpServerConfig,
+) -> Option<String> {
+    let init_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "metamcp-rust", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let (_, sid) = send_jsonrpc_with_session(client, srv, &init_payload, None)
+        .await
+        .ok()?;
+    if let Some(ref session_id) = sid {
+        let notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+        let _ = send_jsonrpc_with_session(client, srv, &notif, Some(session_id)).await;
+    }
+    sid
 }
 
 async fn fetch_upstream_tools(
@@ -306,23 +605,27 @@ async fn fetch_upstream_tools(
         "params": {}
     });
 
-    let mut req = client
-        .post(&srv.url)
-        .timeout(Duration::from_millis(srv.timeout_ms.max(1000)))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .json(&payload);
+    let body = match send_jsonrpc_with_session(client, srv, &payload, None).await {
+        Ok((val, _)) => val,
+        Err((Some(400 | 404 | 406), _)) | Err((_, _)) => {
+            if let Some(sid) = initialize_session(client, srv).await {
+                send_jsonrpc_with_session(client, srv, &payload, Some(&sid))
+                    .await
+                    .map(|(v, _)| v)
+                    .map_err(|(_, e)| e)?
+            } else {
+                send_jsonrpc_with_session(client, srv, &payload, None)
+                    .await
+                    .map(|(v, _)| v)
+                    .map_err(|(_, e)| e)?
+            }
+        }
+    };
 
-    if let Some(auth) = srv.auth_header.as_deref().filter(|s| !s.trim().is_empty()) {
-        req = req.header("Authorization", auth);
+    if let Some(err) = body.get("error") {
+        return Err(format!("MCP Error: {err}"));
     }
 
-    let res = req.send().await.map_err(|e| format!("Rede: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status().as_u16()));
-    }
-
-    let body: serde_json::Value = res.json().await.map_err(|e| format!("JSON: {e}"))?;
     let arr = body
         .get("result")
         .and_then(|r| r.get("tools"))
@@ -366,23 +669,21 @@ async fn call_upstream_tool(
         }
     });
 
-    let mut req = client
-        .post(&srv.url)
-        .timeout(Duration::from_millis(srv.timeout_ms.max(1000)))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .json(&payload);
+    let body = match send_jsonrpc_with_session(client, srv, &payload, None).await {
+        Ok((val, _)) => val,
+        Err((Some(400 | 404 | 406), _)) => {
+            if let Some(sid) = initialize_session(client, srv).await {
+                send_jsonrpc_with_session(client, srv, &payload, Some(&sid))
+                    .await
+                    .map(|(v, _)| v)
+                    .map_err(|(_, e)| e)?
+            } else {
+                return Err("Sessão MCP recusada pelo servidor upstream".to_string());
+            }
+        }
+        Err((_, e)) => return Err(e),
+    };
 
-    if let Some(auth) = srv.auth_header.as_deref().filter(|s| !s.trim().is_empty()) {
-        req = req.header("Authorization", auth);
-    }
-
-    let res = req.send().await.map_err(|e| format!("Rede: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status().as_u16()));
-    }
-
-    let body: serde_json::Value = res.json().await.map_err(|e| format!("JSON: {e}"))?;
     if let Some(err) = body.get("error") {
         return Err(err.to_string());
     }
@@ -401,15 +702,25 @@ mod tests {
         let db = Arc::new(DbService::open_sqlite_only(std::path::Path::new(":memory:")).unwrap());
         let gw = McpGateway::new(db, reqwest::Client::new());
         let resp = gw
-            .handle_rpc(JsonRpcRequest {
-                jsonrpc: Some("2.0".to_string()),
-                id: Some(serde_json::json!(1)),
-                method: "initialize".to_string(),
-                params: serde_json::json!({}),
-            })
+            .handle_rpc(
+                JsonRpcRequest {
+                    jsonrpc: Some("2.0".to_string()),
+                    id: Some(serde_json::json!(1)),
+                    method: "initialize".to_string(),
+                    params: serde_json::json!({}),
+                },
+                None,
+            )
             .await;
         assert!(resp.error.is_none());
         let result = resp.result.unwrap();
         assert_eq!(result["serverInfo"]["name"], "metamcp-rust");
+    }
+
+    #[test]
+    fn parses_sse_and_json_responses() {
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
+        let parsed = parse_mcp_jsonrpc_body(sse).unwrap();
+        assert!(parsed.get("result").is_some());
     }
 }

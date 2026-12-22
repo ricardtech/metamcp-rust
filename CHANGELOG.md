@@ -2,6 +2,25 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.2.0] - 21/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **3.929 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+
+### Adicionado & Corrigido
+- **Autenticação Upstream Completa (`src/db.rs`, `src/gateway.rs`):**
+  - **Causa Raiz do `HTTP 401`:** Servidores cadastrados no PostgreSQL com credenciais em `mcp_servers.headers` (`jsonb`) ou `oauth_sessions.tokens` (`access_token`) não recebiam esses cabeçalhos porque apenas `bearer_token` era lido.
+  - **Solução:** Leitura integral de `mcp_servers.headers` e `oauth_sessions.tokens` no PostgreSQL, além de suporte a `headers` JSON no SQLite e aplicação automática em todas as chamadas `tools/list` e `tools/call`.
+- **Streamable HTTP & SSE (`src/gateway.rs`):**
+  - **Causa Raiz do erro JSON:** Upstreams modernos retornam `text/event-stream` (`data: {...}`) ou exigem handshake `initialize` + `Mcp-Session-Id`.
+  - **Solução:** Parser híbrido JSON + SSE (`parse_mcp_jsonrpc_body`) e handshake automático `initialize` com propagação de `Mcp-Session-Id`.
+- **CRUD Completo, Teste Sob Demanda, Namespaces, API Keys, Playground & Logs (`src/routes.rs`, `src/db.rs`, `src/gateway.rs`):**
+  - Endpoints `PUT /api/servers/{id}`, `POST /api/servers/{id}/test`, `POST /api/tools/{name}/toggle`, `POST /api/tools/call`, `GET/POST/DELETE /api/namespaces`, `POST /api/namespaces/{id}/servers/{server_id}`, `GET/POST/DELETE /api/keys` e `GET /api/logs`.
+  - Filtro de endpoint por namespace em `POST /metamcp/{endpoint}/mcp`.
+- **UI Neutra & Tema Claro/Escuro (`frontend/src/App.vue`, `frontend/src/style.css`):**
+  - Paleta neutra Zinc com alternância manual Claro/Escuro (`@custom-variant dark`), botões **Testar** e **Editar** em cada servidor, **Tool Playground**, **Namespaces & Endpoints** (com snippet copiável), **API Keys** e **Logs MCP**.
+- **Governança Open-Source:** `.env.example` documentado, `LICENSE` (MIT) e templates de Issue em `.github/ISSUE_TEMPLATE/`.
+
 ## [1.1.2] - 21/12/2026
 
 ### 📊 Métricas de Código

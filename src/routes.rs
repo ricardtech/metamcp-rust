@@ -6,14 +6,14 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use scrypt::{scrypt, Params};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
@@ -22,7 +22,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::db::DbService;
 use crate::gateway::McpGateway;
-use crate::models::{JsonRpcRequest, McpServerConfig};
+use crate::models::{JsonRpcRequest, McpServerConfig, UpdateServerRequest};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -61,12 +61,18 @@ fn verify_better_auth_scrypt(password: &str, stored_hash: &str) -> bool {
         return false;
     };
     let normalized: String = password.nfkc().collect();
-    // better-auth scrypt defaults: N=16384 (log_n=14), r=16, p=1, dkLen=64
     let Ok(params) = Params::new(14, 16, 1, expected_key.len()) else {
         return false;
     };
     let mut derived = vec![0u8; expected_key.len()];
-    if scrypt(normalized.as_bytes(), salt_hex.trim().as_bytes(), &params, &mut derived).is_err() {
+    if scrypt(
+        normalized.as_bytes(),
+        salt_hex.trim().as_bytes(),
+        &params,
+        &mut derived,
+    )
+    .is_err()
+    {
         return false;
     }
     derived.ct_eq(&expected_key).into()
@@ -201,7 +207,15 @@ async fn mcp_post_handler(
     State(state): State<AppState>,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    Json(state.gateway.handle_rpc(req).await)
+    Json(state.gateway.handle_rpc(req, None).await)
+}
+
+async fn mcp_endpoint_post_handler(
+    State(state): State<AppState>,
+    AxumPath(endpoint): AxumPath<String>,
+    Json(req): Json<JsonRpcRequest>,
+) -> impl IntoResponse {
+    Json(state.gateway.handle_rpc(req, Some(&endpoint)).await)
 }
 
 async fn mcp_get_handler() -> impl IntoResponse {
@@ -228,6 +242,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
         "runtime": "Rust (Axum)",
+        "version": env!("CARGO_PKG_VERSION"),
         "uptime": state.started_at.elapsed().as_secs_f64(),
         "serversTotal": servers.len(),
         "serversHealthy": healthy_count,
@@ -257,6 +272,46 @@ async fn servers_upsert_handler(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err })),
+        ),
+    }
+}
+
+async fn servers_update_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UpdateServerRequest>,
+) -> impl IntoResponse {
+    if body.name.trim().is_empty() || body.url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "name e url são obrigatórios" })),
+        );
+    }
+    match state.db.update_server(&id, &body).await {
+        Ok(true) => {
+            state.gateway.refresh_all().await;
+            (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Servidor não encontrado" })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        ),
+    }
+}
+
+async fn servers_test_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.gateway.test_server(&id).await {
+        Ok(result) => (StatusCode::OK, Json(serde_json::json!(result))),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err })),
         ),
     }
 }
@@ -293,6 +348,174 @@ async fn tools_list_handler(State(state): State<AppState>) -> impl IntoResponse 
     Json(state.gateway.list_cached_tools())
 }
 
+async fn tools_toggle_handler(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ToggleBody>,
+) -> impl IntoResponse {
+    match state.db.set_tool_enabled(&name, body.enabled).await {
+        Ok(()) => {
+            state.gateway.refresh_all().await;
+            (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToolCallBody {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+async fn tools_call_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ToolCallBody>,
+) -> impl IntoResponse {
+    let started = Instant::now();
+    match state
+        .gateway
+        .call_tool_direct(&body.name, body.arguments)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "result": result
+            })),
+        ),
+        Err(err) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "error": err
+            })),
+        ),
+    }
+}
+
+async fn namespaces_list_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.db.list_namespaces().await)
+}
+
+#[derive(Deserialize)]
+struct NamespaceCreateBody {
+    name: String,
+    description: Option<String>,
+}
+
+async fn namespaces_create_handler(
+    State(state): State<AppState>,
+    Json(body): Json<NamespaceCreateBody>,
+) -> impl IntoResponse {
+    match state
+        .db
+        .create_namespace(&body.name, body.description.as_deref())
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        ),
+    }
+}
+
+async fn namespaces_delete_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let ok = state.db.delete_namespace(&id).await;
+    Json(serde_json::json!({ "success": ok }))
+}
+
+#[derive(Deserialize)]
+struct NamespaceServerToggleBody {
+    active: bool,
+}
+
+async fn namespaces_server_toggle_handler(
+    State(state): State<AppState>,
+    AxumPath((ns_id, server_id)): AxumPath<(String, String)>,
+    Json(body): Json<NamespaceServerToggleBody>,
+) -> impl IntoResponse {
+    match state
+        .db
+        .set_namespace_server_status(&ns_id, &server_id, body.active)
+        .await
+    {
+        Ok(()) => {
+            state.gateway.refresh_all().await;
+            (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        ),
+    }
+}
+
+async fn keys_list_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.db.list_api_keys().await)
+}
+
+#[derive(Deserialize)]
+struct KeyCreateBody {
+    name: String,
+}
+
+async fn keys_create_handler(
+    State(state): State<AppState>,
+    Json(body): Json<KeyCreateBody>,
+) -> impl IntoResponse {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = Sha256::new();
+    hasher.update(state.auth_secret.as_bytes());
+    hasher.update(body.name.as_bytes());
+    hasher.update(nanos.to_le_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let raw_key = format!("sk_mt_{}", &digest[..40]);
+
+    match state.db.create_api_key(&body.name, &raw_key).await {
+        Ok(()) => {
+            state.gateway.refresh_all().await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "success": true, "key": raw_key })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        ),
+    }
+}
+
+async fn keys_delete_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let ok = state.db.delete_api_key(&id).await;
+    if ok {
+        state.gateway.refresh_all().await;
+    }
+    Json(serde_json::json!({ "success": ok }))
+}
+
+async fn logs_list_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.gateway.list_call_logs())
+}
+
 async fn refresh_handler(State(state): State<AppState>) -> impl IntoResponse {
     state.gateway.refresh_all().await;
     Json(serde_json::json!({
@@ -305,7 +528,10 @@ async fn serve_ui(State(state): State<AppState>) -> Response {
     let index = state.public_dir.join("index.html");
     match tokio::fs::read_to_string(index).await {
         Ok(html) => Html(html).into_response(),
-        Err(_) => Html("<h1>MetaMCP Rust Gateway</h1><p>Endpoint MCP em <code>POST /mcp</code></p>").into_response(),
+        Err(_) => Html(
+            "<h1>MetaMCP Rust Gateway</h1><p>Endpoint MCP em <code>POST /mcp</code></p>",
+        )
+        .into_response(),
     }
 }
 
@@ -319,7 +545,7 @@ pub fn build_router(state: AppState, public_dir: &Path) -> Router {
         )
         .route(
             "/metamcp/{endpoint}/mcp",
-            post(mcp_post_handler)
+            post(mcp_endpoint_post_handler)
                 .get(mcp_get_handler)
                 .delete(mcp_delete_handler),
         )
@@ -330,9 +556,27 @@ pub fn build_router(state: AppState, public_dir: &Path) -> Router {
 
     let admin_routes = Router::new()
         .route("/servers", get(servers_list_handler).post(servers_upsert_handler))
+        .route(
+            "/servers/{id}",
+            put(servers_update_handler).delete(servers_delete_handler),
+        )
         .route("/servers/{id}/toggle", post(servers_toggle_handler))
-        .route("/servers/{id}", delete(servers_delete_handler))
+        .route("/servers/{id}/test", post(servers_test_handler))
         .route("/tools", get(tools_list_handler))
+        .route("/tools/call", post(tools_call_handler))
+        .route("/tools/{name}/toggle", post(tools_toggle_handler))
+        .route(
+            "/namespaces",
+            get(namespaces_list_handler).post(namespaces_create_handler),
+        )
+        .route("/namespaces/{id}", delete(namespaces_delete_handler))
+        .route(
+            "/namespaces/{id}/servers/{server_id}",
+            post(namespaces_server_toggle_handler),
+        )
+        .route("/keys", get(keys_list_handler).post(keys_create_handler))
+        .route("/keys/{id}", delete(keys_delete_handler))
+        .route("/logs", get(logs_list_handler))
         .route("/refresh", post(refresh_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

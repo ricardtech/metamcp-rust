@@ -1,6 +1,6 @@
 [package]
 name = "metamcp-rust"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 description = "Agregador MCP Streamable HTTP de alta performance em Rust (Axum + Tokio + Reqwest + tokio-postgres / SQLite) substituindo o MetaMCP Node/Next.js"
 

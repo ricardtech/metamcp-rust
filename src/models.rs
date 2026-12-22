@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10,6 +12,10 @@ pub struct McpServerConfig {
     pub transport: String,
     #[serde(default)]
     pub auth_header: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub has_oauth: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_timeout_ms")]
@@ -41,6 +47,31 @@ pub struct ServerHealthStatus {
     pub consecutive_failures: u32,
     pub tools_count: usize,
     pub last_error: Option<String>,
+    pub has_bearer: bool,
+    pub has_oauth: bool,
+    pub header_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateServerRequest {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub url: String,
+    pub transport: Option<String>,
+    pub auth_header: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub clear_auth: Option<bool>,
+    pub clear_headers: Option<bool>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub tools_count: usize,
+    pub tools: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +83,43 @@ pub struct CachedTool {
     pub description: Option<String>,
     #[serde(rename = "inputSchema")]
     pub input_schema: serde_json::Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceServerItem {
+    pub server_id: String,
+    pub server_name: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceSummary {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub servers: Vec<NamespaceServerItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyInfo {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub is_active: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallLogEntry {
+    pub id: u64,
+    pub timestamp: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub latency_ms: u64,
+    pub ok: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
