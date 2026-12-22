@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use tracing_subscriber::EnvFilter;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use crate::db::DbService;
 use crate::gateway::McpGateway;
 use crate::routes::{build_router, AppState};
@@ -33,7 +36,7 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -63,6 +66,8 @@ async fn main() {
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .expect("Falha ao criar Reqwest client");
 
@@ -70,7 +75,8 @@ async fn main() {
 
     let gw_bg = Arc::clone(&gateway);
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        // Sincroniza na inicialização e depois a cada 30 min (evita churn de rede/RAM)
+        let mut ticker = tokio::time::interval(Duration::from_secs(1800));
         loop {
             ticker.tick().await;
             gw_bg.refresh_all().await;

@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.3.0] - 21/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **4.262 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+
+### Adicionado & Otimizado
+- **Correção Crítica de Consumo de Memória RAM (`1.75 GB` → `~20-35 MB`):**
+  - **Causa Raiz:** Fragmentação de arenas do `glibc malloc` (`64 MB` por worker thread Tokio) causada por re-sincronização completa de 821 schemas JSON a cada `60s` (`1.48 GB/h` de tráfego HTTP e retenção permanente em RSS).
+  - **Solução (`Cargo.toml`, `src/main.rs`, `Dockerfile`):** Substituído alocador global por **`mimalloc 0.1`**, fixado `worker_threads = 2`, intervalo de background refresh ajustado para `1800s` (30 min), `pool_max_idle_per_host(2)` no Reqwest e `MALLOC_ARENA_MAX=2`.
+- **Instalar Servidor MCP (`POST /api/servers/import`, `frontend/src/App.vue`):**
+  - Modal **Instalar MCP** com presets rápidos (Context7, GitHub, Gemini API Docs, Dozzle) e importador em lote de JSON padrão `mcpServers` (`url`, `serverUrl`, `httpUrl`, `headers`, `bearerToken`).
+- **Instalar no Cliente (1-Clique):**
+  - Gerador interativo na aba **Namespaces & Endpoints** para **Antigravity**, **Claude Code (CLI)**, **Cursor**, **VS Code** (com deep-link `vscode:mcp/install`), **Windsurf** e **OpenCode**.
+
 ## [1.2.0] - 21/12/2026
 
 ### 📊 Métricas de Código

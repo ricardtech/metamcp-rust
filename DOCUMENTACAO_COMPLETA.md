@@ -1,8 +1,8 @@
 # 📘 Documentação Oficial Completa — MetaMCP Rust Gateway (Ecossistema Ricard Tech)
 
-> **Versão Documentada**: **`v1.2.0`**  
-> **Imagem Docker Alvo**: `alaxricard/metamcp-rust:1.2.0` (`alaxricard/metamcp-rust:latest`)  
-> **Stack**: Backend **Rust** (`Axum 0.8 + Tokio + Reqwest 0.13 + tokio-postgres 0.7 / SQLite rusqlite 0.44 + scrypt + hmac + subtle`) + UI Estática **Vue 3** (`frontend/`: Vite 8.4 + Tailwind CSS v4 + `lucide-vue-next`)  
+> **Versão Documentada**: **`v1.3.0`**  
+> **Imagem Docker Alvo**: `alaxricard/metamcp-rust:1.3.0` (`alaxricard/metamcp-rust:latest`)  
+> **Stack**: Backend **Rust** (`Axum 0.8 + Tokio (2 workers) + mimalloc 0.1 + Reqwest 0.13 + tokio-postgres 0.7 / SQLite rusqlite 0.44 + scrypt + hmac + subtle`) + UI Estática **Vue 3** (`frontend/`: Vite 8.4 + Tailwind CSS v4 + `lucide-vue-next`)  
 > **Última Atualização**: 21/12/2026
 
 ---
@@ -33,5 +33,7 @@
 
 ## 3. Build, Testes & Métricas
 
-- **Build Frontend**: `cd frontend && bun run build` (`1.74s`, `24.62 kB` CSS, `114.56 kB` JS)
-- **Métricas de Código**: **3.929 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+- **Build Frontend**: `cd frontend && bun run build` (`2.42s`, `25.17 kB` CSS, `120.71 kB` JS)
+- **Métricas de Código**: **4.262 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+- **Otimização de Memória (`v1.3.0`)**: `#[global_allocator] static GLOBAL: mimalloc::MiMalloc`, `worker_threads = 2`, `refresh_all` a cada `1800s` e `MALLOC_ARENA_MAX=2` (eliminando retenção de arenas `64 MB` do `glibc`).
+- **Instalação (`v1.3.0`)**: `POST /api/servers/import` (importador `mcpServers` + presets) e gerador 1-clique para clientes MCP (`Antigravity`, `Claude CLI`, `Cursor`, `VS Code`, `Windsurf`, `OpenCode`).

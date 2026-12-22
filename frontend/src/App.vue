@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   Cpu,
+  Download,
   FlaskConical,
   FolderKanban,
   KeyRound,
@@ -156,6 +157,141 @@ const playgroundResult = ref<{ ok: boolean; latency_ms: number; data: string } |
 const showNsModal = ref(false);
 const nsForm = ref({ name: "", description: "" });
 const nsError = ref("");
+
+// Install MCP Server modal (Import JSON + Presets)
+const showInstallModal = ref(false);
+const installJson = ref(
+  JSON.stringify(
+    {
+      mcpServers: {
+        context7: {
+          url: "https://mcp.context7.com/mcp",
+        },
+      },
+    },
+    null,
+    2
+  )
+);
+const installBusy = ref(false);
+const installResult = ref<{ installed: string[]; skipped: { name: string; reason: string }[]; error?: string } | null>(null);
+
+const installPresets = [
+  {
+    label: "Context7 Docs",
+    json: { mcpServers: { context7: { url: "https://mcp.context7.com/mcp" } } },
+  },
+  {
+    label: "GitHub MCP",
+    json: { mcpServers: { github: { url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer <SEU_TOKEN_GITHUB>" } } } },
+  },
+  {
+    label: "Gemini API Docs",
+    json: { mcpServers: { "gemini-api-docs": { url: "https://gemini-api-docs-mcp.dev" } } },
+  },
+  {
+    label: "Dozzle Logs",
+    json: { mcpServers: { dozzle: { url: "https://mcp.dozzle.dev/mcp", headers: { Authorization: "Bearer <SEU_TOKEN>" } } } },
+  },
+];
+
+function applyInstallPreset(presetJson: Record<string, unknown>) {
+  installJson.value = JSON.stringify(presetJson, null, 2);
+  installResult.value = null;
+}
+
+async function submitInstallJson() {
+  installBusy.value = true;
+  installResult.value = null;
+  try {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(installJson.value);
+    } catch {
+      installResult.value = { installed: [], skipped: [], error: "JSON inválido. Verifique a sintaxe." };
+      return;
+    }
+    const res = await apiFetch("/api/servers/import", {
+      method: "POST",
+      body: JSON.stringify(parsed),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      installResult.value = { installed: [], skipped: [], error: data.error || "Falha ao instalar." };
+      return;
+    }
+    installResult.value = {
+      installed: data.installed || [],
+      skipped: data.skipped || [],
+    };
+    await loadAll();
+  } finally {
+    installBusy.value = false;
+  }
+}
+
+// Install in Client generator
+const installClient = ref<"antigravity" | "claude-cli" | "cursor" | "vscode" | "windsurf" | "opencode">("antigravity");
+const installEndpointSlug = ref("");
+
+function clientInstallSnippet(client: string, endpointSlug?: string) {
+  const url = endpointSlug
+    ? `${originUrl.value}/metamcp/${endpointSlug}/mcp`
+    : `${originUrl.value}/mcp`;
+  if (client === "claude-cli") {
+    return `claude mcp add --transport http metamcp "${url}" --header "Authorization: Bearer <SUA_API_KEY>"`;
+  }
+  if (client === "opencode") {
+    return JSON.stringify(
+      {
+        mcp: {
+          metamcp: {
+            type: "remote",
+            url,
+            headers: { Authorization: "Bearer <SUA_API_KEY>" },
+          },
+        },
+      },
+      null,
+      2
+    );
+  }
+  if (client === "vscode") {
+    return JSON.stringify(
+      {
+        servers: {
+          metamcp: {
+            type: "http",
+            url,
+            headers: { Authorization: "Bearer <SUA_API_KEY>" },
+          },
+        },
+      },
+      null,
+      2
+    );
+  }
+  return JSON.stringify(
+    {
+      mcpServers: {
+        metamcp: {
+          url,
+          headers: { Authorization: "Bearer <SUA_API_KEY>" },
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+function vscodeInstallDeepLink(endpointSlug?: string) {
+  const url = endpointSlug
+    ? `${originUrl.value}/metamcp/${endpointSlug}/mcp`
+    : `${originUrl.value}/mcp`;
+  const payload = JSON.stringify({ name: endpointSlug ? `metamcp-${endpointSlug}` : "metamcp", type: "http", url });
+  return `vscode:mcp/install?${encodeURIComponent(payload)}`;
+}
 
 // API Key modal
 const newKeyName = ref("");
@@ -805,6 +941,13 @@ onMounted(loadAll);
           <div class="flex items-center gap-2.5">
             <button
               v-if="activeTab === 'servers'"
+              @click="showInstallModal = true; installResult = null"
+              class="inline-flex items-center gap-2 rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-800 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            >
+              <Download class="h-4 w-4" /> Instalar MCP
+            </button>
+            <button
+              v-if="activeTab === 'servers'"
               @click="openAddModal"
               class="inline-flex items-center gap-2 rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-800 transition hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
             >
@@ -1013,21 +1156,42 @@ onMounted(loadAll);
         <!-- TAB 3: NAMESPACES & ENDPOINTS -->
         <section v-if="activeTab === 'namespaces'" class="space-y-4">
           <div class="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-            <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 class="text-sm font-semibold">Endpoint Global Unificado</h3>
-                <p class="text-xs text-zinc-500 dark:text-zinc-400">Expõe todos os servidores ativos em um único endereço Streamable HTTP.</p>
+                <h3 class="text-sm font-semibold">Instalar no Cliente MCP (1-Clique)</h3>
+                <p class="text-xs text-zinc-500 dark:text-zinc-400">Escolha o aplicativo e o endpoint para gerar a configuração pronta.</p>
               </div>
-              <button
-                @click="copyText(mcpConfigSnippet())"
-                class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-              >
-                <Check v-if="copiedText === mcpConfigSnippet()" class="h-3.5 w-3.5 text-emerald-500" />
-                <Copy v-else class="h-3.5 w-3.5" />
-                Copiar JSON MCP
-              </button>
+              <div class="flex flex-wrap items-center gap-2">
+                <select v-model="installClient" class="rounded-lg border border-zinc-300 bg-zinc-50 px-2.5 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950">
+                  <option value="antigravity">Antigravity</option>
+                  <option value="claude-cli">Claude Code (CLI)</option>
+                  <option value="cursor">Cursor</option>
+                  <option value="vscode">VS Code</option>
+                  <option value="windsurf">Windsurf</option>
+                  <option value="opencode">OpenCode</option>
+                </select>
+                <select v-model="installEndpointSlug" class="rounded-lg border border-zinc-300 bg-zinc-50 px-2.5 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950">
+                  <option value="">Global (/mcp)</option>
+                  <option v-for="ns in namespacesList" :key="ns.id" :value="ns.name">/metamcp/{{ ns.name }}/mcp</option>
+                </select>
+                <a
+                  v-if="installClient === 'vscode'"
+                  :href="vscodeInstallDeepLink(installEndpointSlug)"
+                  class="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900"
+                >
+                  <Download class="h-3.5 w-3.5" /> Instalar no VS Code
+                </a>
+                <button
+                  @click="copyText(clientInstallSnippet(installClient, installEndpointSlug))"
+                  class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                >
+                  <Check v-if="copiedText === clientInstallSnippet(installClient, installEndpointSlug)" class="h-3.5 w-3.5 text-emerald-500" />
+                  <Copy v-else class="h-3.5 w-3.5" />
+                  Copiar Configuração
+                </button>
+              </div>
             </div>
-            <pre class="mt-3 overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950">{{ mcpConfigSnippet() }}</pre>
+            <pre class="mt-3 overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950">{{ clientInstallSnippet(installClient, installEndpointSlug) }}</pre>
           </div>
 
           <div v-for="ns in namespacesList" :key="ns.id" class="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
@@ -1275,6 +1439,59 @@ onMounted(loadAll);
             </span>
           </div>
           <pre class="max-h-64 overflow-auto rounded-lg border border-zinc-200 bg-zinc-50 p-3 font-mono text-xs dark:border-zinc-800 dark:bg-zinc-950">{{ playgroundResult.data }}</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal Install MCP (JSON Import + Presets) -->
+    <div v-if="showInstallModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+      <div class="w-full max-w-2xl rounded-2xl border border-zinc-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
+        <div class="mb-4 flex items-center justify-between">
+          <div>
+            <h3 class="text-lg font-bold">Instalar Servidor MCP</h3>
+            <p class="text-xs text-zinc-500 dark:text-zinc-400">Escolha um preset rápido ou cole um bloco JSON padrão `mcpServers`.</p>
+          </div>
+          <button @click="showInstallModal = false" class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="mb-3 flex flex-wrap gap-2">
+          <button
+            v-for="p in installPresets"
+            :key="p.label"
+            @click="applyInstallPreset(p.json)"
+            class="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800"
+          >
+            + {{ p.label }}
+          </button>
+        </div>
+
+        <textarea
+          v-model="installJson"
+          rows="9"
+          class="w-full rounded-lg border border-zinc-300 bg-zinc-50 p-3 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
+        />
+
+        <div v-if="installResult" class="mt-3 space-y-1.5 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+          <p v-if="installResult.error" class="text-rose-600 dark:text-rose-400">{{ installResult.error }}</p>
+          <p v-if="installResult.installed.length" class="text-emerald-600 dark:text-emerald-400">
+            Instalados: {{ installResult.installed.join(", ") }}
+          </p>
+          <ul v-if="installResult.skipped.length" class="list-disc pl-4 text-amber-600 dark:text-amber-400">
+            <li v-for="s in installResult.skipped" :key="s.name">{{ s.name }}: {{ s.reason }}</li>
+          </ul>
+        </div>
+
+        <div class="mt-5 flex justify-end gap-2">
+          <button @click="showInstallModal = false" class="rounded-lg border border-zinc-300 px-4 py-2 text-sm dark:border-zinc-700">Fechar</button>
+          <button
+            @click="submitInstallJson"
+            :disabled="installBusy"
+            class="inline-flex items-center gap-2 rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+          >
+            <Download class="h-4 w-4" /> {{ installBusy ? "Instalando..." : "Instalar no MetaMCP" }}
+          </button>
         </div>
       </div>
     </div>

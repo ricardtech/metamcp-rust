@@ -32,5 +32,6 @@ RUN mkdir -p /app/data
 EXPOSE 12008
 ENV PORT=12008
 ENV HOST=0.0.0.0
+ENV MALLOC_ARENA_MAX=2
 
 CMD ["/app/metamcp-rust"]

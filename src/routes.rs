@@ -276,6 +276,115 @@ async fn servers_upsert_handler(
     }
 }
 
+async fn servers_import_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let Some(map) = payload
+        .get("mcpServers")
+        .and_then(|v| v.as_object())
+        .or_else(|| payload.as_object())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Envie um JSON válido com 'mcpServers'." })),
+        );
+    };
+
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+
+    for (raw_name, cfg) in map {
+        if raw_name == "mcpServers" {
+            continue;
+        }
+        let url = cfg
+            .get("url")
+            .or_else(|| cfg.get("serverUrl"))
+            .or_else(|| cfg.get("httpUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(url) = url else {
+            let reason = if cfg.get("command").is_some() {
+                "STDIO local requer bridge HTTP/supergateway; informe 'url' Streamable HTTP/SSE"
+            } else {
+                "Campo 'url' ausente"
+            };
+            skipped.push(serde_json::json!({ "name": raw_name, "reason": reason }));
+            continue;
+        };
+
+        let mut headers = std::collections::HashMap::new();
+        if let Some(hdrs) = cfg.get("headers").and_then(|v| v.as_object()) {
+            for (hk, hv) in hdrs {
+                if let Some(s) = hv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    headers.insert(hk.trim().to_string(), s.to_string());
+                }
+            }
+        }
+
+        let auth_header = cfg
+            .get("bearerToken")
+            .or_else(|| cfg.get("bearer_token"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let transport = cfg
+            .get("type")
+            .or_else(|| cfg.get("transport"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_else(|| {
+                if url.ends_with("/sse") {
+                    "sse".to_string()
+                } else {
+                    "streamable_http".to_string()
+                }
+            });
+
+        let slug: String = raw_name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+
+        let srv = McpServerConfig {
+            id: slug.clone(),
+            name: raw_name.clone(),
+            namespace: slug,
+            url: url.to_string(),
+            transport,
+            auth_header,
+            headers,
+            has_oauth: false,
+            enabled: true,
+            timeout_ms: 15_000,
+        };
+
+        match state.db.upsert_server(&srv).await {
+            Ok(()) => installed.push(raw_name.clone()),
+            Err(e) => skipped.push(serde_json::json!({ "name": raw_name, "reason": e })),
+        }
+    }
+
+    if !installed.is_empty() {
+        state.gateway.refresh_all().await;
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "success": true,
+            "installed": installed,
+            "skipped": skipped
+        })),
+    )
+}
+
 async fn servers_update_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -556,6 +665,7 @@ pub fn build_router(state: AppState, public_dir: &Path) -> Router {
 
     let admin_routes = Router::new()
         .route("/servers", get(servers_list_handler).post(servers_upsert_handler))
+        .route("/servers/import", post(servers_import_handler))
         .route(
             "/servers/{id}",
             put(servers_update_handler).delete(servers_delete_handler),
