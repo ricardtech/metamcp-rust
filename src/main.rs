@@ -75,11 +75,19 @@ async fn main() {
 
     let gw_bg = Arc::clone(&gateway);
     tokio::spawn(async move {
-        // Sincroniza na inicialização e depois a cada 30 min (evita churn de rede/RAM)
-        let mut ticker = tokio::time::interval(Duration::from_secs(1800));
+        // Sincroniza na inicialização e depois a cada 30 min; expira schemas ociosos (>15 min) a cada 5 min
+        let mut refresh_ticker = tokio::time::interval(Duration::from_secs(1800));
+        let mut evict_ticker = tokio::time::interval(Duration::from_secs(300));
+        evict_ticker.tick().await;
         loop {
-            ticker.tick().await;
-            gw_bg.refresh_all().await;
+            tokio::select! {
+                _ = refresh_ticker.tick() => {
+                    gw_bg.refresh_all().await;
+                }
+                _ = evict_ticker.tick() => {
+                    gw_bg.evict_idle_schemas(Duration::from_secs(900));
+                }
+            }
         }
     });
 

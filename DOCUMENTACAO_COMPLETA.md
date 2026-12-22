@@ -34,6 +34,8 @@
 ## 3. Build, Testes & Métricas
 
 - **Build Frontend**: `cd frontend && bun run build` (`2.42s`, `25.17 kB` CSS, `120.71 kB` JS)
-- **Métricas de Código**: **4.262 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
-- **Otimização de Memória (`v1.3.0`)**: `#[global_allocator] static GLOBAL: mimalloc::MiMalloc`, `worker_threads = 2`, `refresh_all` a cada `1800s` e `MALLOC_ARENA_MAX=2` (eliminando retenção de arenas `64 MB` do `glibc`).
+- **Métricas de Código**: **4.394 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+- **Otimização de Memória (`v1.3.0`–`v1.3.1`)**:
+  - `v1.3.0`: `#[global_allocator] static GLOBAL: mimalloc::MiMalloc`, `worker_threads = 2`, `refresh_all` a cada `1800s` e `MALLOC_ARENA_MAX=2` (eliminando retenção de arenas `64 MB` do `glibc`).
+  - `v1.3.1`: `Box<serde_json::value::RawValue>` em `CachedTool.input_schema` (elimina árvore DOM `serde_json::Value`), `McpGateway::tools_count()` sem clonagem em `/health` e `/api/refresh`, `Semaphore(MAX_CONCURRENT_SYNC = 2)` no sync e cache sob demanda `tools_by_server` com expiração automática (`IDLE_SCHEMA_TTL = 900s`) verificada a cada `300s` (`evict_idle_schemas` + `shrink_to_fit()`), fazendo a RAM escalar apenas pelos MCPs efetivamente em uso.
 - **Instalação (`v1.3.0`)**: `POST /api/servers/import` (importador `mcpServers` + presets) e gerador 1-clique para clientes MCP (`Antigravity`, `Claude CLI`, `Cursor`, `VS Code`, `Windsurf`, `OpenCode`).

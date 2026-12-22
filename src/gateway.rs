@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::db::DbService;
@@ -13,10 +14,12 @@ use crate::models::{
 
 const MAX_CIRCUIT_FAILURES: u32 = 3;
 const MAX_CALL_LOGS: usize = 100;
+const MAX_CONCURRENT_SYNC: usize = 2;
+const IDLE_SCHEMA_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Default)]
 struct RegistryState {
-    tools: Vec<CachedTool>,
+    tools_by_server: HashMap<String, (Instant, Vec<CachedTool>)>,
     tool_index: HashMap<String, (String, String)>, // namespaced_name -> (server_id, original_name)
     servers_by_id: HashMap<String, McpServerConfig>,
     health: HashMap<String, ServerHealthStatus>,
@@ -48,17 +51,32 @@ impl McpGateway {
             self.db.list_active_api_keys(),
             self.db.list_disabled_tools()
         );
+        let active_timestamps: HashMap<String, Instant> = self
+            .state
+            .read()
+            .map(|g| {
+                g.tools_by_server
+                    .iter()
+                    .filter(|(_, (ts, _))| ts.elapsed() <= IDLE_SCHEMA_TTL)
+                    .map(|(id, (ts, _))| (id.clone(), *ts))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SYNC));
         let mut join_set = JoinSet::new();
 
         for srv in servers.iter().filter(|s| s.enabled).cloned() {
             let client = self.http.clone();
+            let permit_sem = Arc::clone(&sem);
             join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await;
                 let res = fetch_upstream_tools(&client, &srv).await;
                 (srv, res)
             });
         }
 
-        let mut next_tools = Vec::new();
+        let mut next_tools_by_server: HashMap<String, (Instant, Vec<CachedTool>)> = HashMap::new();
         let mut next_index = HashMap::new();
         let mut next_servers = HashMap::new();
         let mut next_health = HashMap::new();
@@ -78,6 +96,12 @@ impl McpGateway {
                 match outcome {
                     Ok(upstream_tools) => {
                         let count = upstream_tools.len();
+                        let keep_schemas = active_timestamps.get(&srv.id).copied();
+                        let mut server_tools = if keep_schemas.is_some() {
+                            Vec::with_capacity(count)
+                        } else {
+                            Vec::new()
+                        };
                         for t in upstream_tools {
                             let namespaced = format!("{}__{}", srv.namespace, t.name);
                             let is_enabled = !disabled_tools.contains(&namespaced);
@@ -85,15 +109,20 @@ impl McpGateway {
                                 namespaced.clone(),
                                 (srv.id.clone(), t.name.clone()),
                             );
-                            next_tools.push(CachedTool {
-                                server_id: srv.id.clone(),
-                                namespace: srv.namespace.clone(),
-                                original_name: t.name,
-                                name: namespaced,
-                                description: t.description,
-                                input_schema: t.input_schema,
-                                enabled: is_enabled,
-                            });
+                            if keep_schemas.is_some() {
+                                server_tools.push(CachedTool {
+                                    server_id: srv.id.clone(),
+                                    namespace: srv.namespace.clone(),
+                                    original_name: t.name,
+                                    name: namespaced,
+                                    description: t.description,
+                                    input_schema: t.input_schema,
+                                    enabled: is_enabled,
+                                });
+                            }
+                        }
+                        if let Some(ts) = keep_schemas {
+                            next_tools_by_server.insert(srv.id.clone(), (ts, server_tools));
                         }
                         next_health.insert(
                             srv.id.clone(),
@@ -122,11 +151,11 @@ impl McpGateway {
             }
         }
 
-        next_tools.sort_by(|a, b| a.name.cmp(&b.name));
-
         if let Ok(mut guard) = self.state.write() {
-            guard.tools = next_tools;
+            guard.tools_by_server = next_tools_by_server;
+            guard.tools_by_server.shrink_to_fit();
             guard.tool_index = next_index;
+            guard.tool_index.shrink_to_fit();
             guard.servers_by_id = next_servers;
             guard.health = next_health;
             guard.api_keys = api_keys;
@@ -217,11 +246,108 @@ impl McpGateway {
             .collect()
     }
 
-    pub fn list_cached_tools(&self) -> Vec<CachedTool> {
+    pub fn tools_count(&self) -> usize {
         self.state
             .read()
-            .map(|g| g.tools.clone())
-            .unwrap_or_default()
+            .map(|g| g.tool_index.len())
+            .unwrap_or(0)
+    }
+
+    pub fn evict_idle_schemas(&self, max_idle: Duration) -> usize {
+        let Ok(mut guard) = self.state.write() else {
+            return 0;
+        };
+        let before = guard.tools_by_server.len();
+        guard
+            .tools_by_server
+            .retain(|_, (last_used, _)| last_used.elapsed() <= max_idle);
+        let removed = before.saturating_sub(guard.tools_by_server.len());
+        if removed > 0 {
+            guard.tools_by_server.shrink_to_fit();
+        }
+        removed
+    }
+
+    pub async fn list_tools_for_servers(
+        &self,
+        allowed_server_ids: Option<&HashSet<String>>,
+    ) -> Vec<CachedTool> {
+        let (target_servers, disabled_tools) = {
+            let Ok(guard) = self.state.read() else {
+                return Vec::new();
+            };
+            let missing: Vec<McpServerConfig> = guard
+                .servers_by_id
+                .values()
+                .filter(|s| s.enabled)
+                .filter(|s| {
+                    allowed_server_ids
+                        .map(|ids| ids.contains(&s.id))
+                        .unwrap_or(true)
+                })
+                .filter(|s| !guard.tools_by_server.contains_key(&s.id))
+                .cloned()
+                .collect();
+            (missing, guard.disabled_tools.clone())
+        };
+
+        if !target_servers.is_empty() {
+            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SYNC));
+            let mut join_set = JoinSet::new();
+            for srv in target_servers {
+                let client = self.http.clone();
+                let permit_sem = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await;
+                    let res = fetch_upstream_tools(&client, &srv).await;
+                    (srv, res)
+                });
+            }
+
+            let mut loaded: Vec<(String, Vec<CachedTool>)> = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((srv, Ok(upstream_tools))) = joined {
+                    let mut list = Vec::with_capacity(upstream_tools.len());
+                    for t in upstream_tools {
+                        let namespaced = format!("{}__{}", srv.namespace, t.name);
+                        let is_enabled = !disabled_tools.contains(&namespaced);
+                        list.push(CachedTool {
+                            server_id: srv.id.clone(),
+                            namespace: srv.namespace.clone(),
+                            original_name: t.name,
+                            name: namespaced,
+                            description: t.description,
+                            input_schema: t.input_schema,
+                            enabled: is_enabled,
+                        });
+                    }
+                    loaded.push((srv.id, list));
+                }
+            }
+
+            if !loaded.is_empty() {
+                if let Ok(mut guard) = self.state.write() {
+                    let now = Instant::now();
+                    for (sid, list) in loaded {
+                        guard.tools_by_server.insert(sid, (now, list));
+                    }
+                }
+            }
+        }
+
+        let Ok(mut guard) = self.state.write() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut result = Vec::new();
+        for (sid, (ts, tools)) in guard.tools_by_server.iter_mut() {
+            if allowed_server_ids.map(|ids| ids.contains(sid)).unwrap_or(true) {
+                *ts = now;
+                result.extend(tools.iter().cloned());
+            }
+        }
+        result.sort_by(|a, b| a.name.cmp(&b.name));
+        result
     }
 
     pub fn list_call_logs(&self) -> Vec<CallLogEntry> {
@@ -319,15 +445,10 @@ impl McpGateway {
             }
             "tools/list" => {
                 let tools: Vec<_> = self
-                    .list_cached_tools()
+                    .list_tools_for_servers(allowed_server_ids.as_ref())
+                    .await
                     .into_iter()
                     .filter(|t| t.enabled)
-                    .filter(|t| {
-                        allowed_server_ids
-                            .as_ref()
-                            .map(|ids| ids.contains(&t.server_id))
-                            .unwrap_or(true)
-                    })
                     .map(|t| {
                         serde_json::json!({
                             "name": t.name,
@@ -480,7 +601,7 @@ fn build_health_status(
 struct UpstreamTool {
     name: String,
     description: Option<String>,
-    input_schema: serde_json::Value,
+    input_schema: Box<serde_json::value::RawValue>,
 }
 
 fn apply_server_headers(
@@ -642,8 +763,11 @@ async fn fetch_upstream_tools(
                 .map(ToString::to_string);
             let input_schema = item
                 .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+                .and_then(|v| serde_json::value::to_raw_value(v).ok())
+                .unwrap_or_else(|| {
+                    serde_json::value::RawValue::from_string(r#"{"type":"object"}"#.to_string())
+                        .expect("valid static json")
+                });
             Some(UpstreamTool {
                 name,
                 description,

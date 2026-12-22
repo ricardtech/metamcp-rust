@@ -2,6 +2,19 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.3.1] - 22/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **4.394 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+
+### Otimizado
+- **Cache de Schemas Sob Demanda por MCP (`src/models.rs`, `src/gateway.rs`, `src/routes.rs`, `src/main.rs`):**
+  - **Causa Raiz:** Mesmo com `mimalloc`, o gateway mantinha permanentemente em RAM os 821+ schemas JSON completos (`serde_json::Value` DOM trees) de todos os 14 servidores MCP, clonando o vetor inteiro a cada `/health` (a cada 30s) e disparando os 14 upstreams simultaneamente no `JoinSet`, elevando o RSS para `~198 MB`.
+  - **Solução:**
+    - `CachedTool.input_schema` e `UpstreamTool.input_schema` migrados de `serde_json::Value` para `Box<serde_json::value::RawValue>` (`features = ["raw_value"]`), reduzindo dezenas de milhares de alocações em heap para 1 única string compacta por ferramenta.
+    - Novo `McpGateway::tools_count()` sem clonagem usado em `/health` e `/api/refresh`.
+    - Cache `tools_by_server` sob demanda com `Semaphore(MAX_CONCURRENT_SYNC = 2)` na descoberta/sync e expiração automática de schemas ociosos (`IDLE_SCHEMA_TTL = 900s` / 15 min) com `shrink_to_fit()` executada a cada `300s` — mantendo apenas os MCPs efetivamente em uso em memória.
+
 ## [1.3.0] - 21/12/2026
 
 ### 📊 Métricas de Código

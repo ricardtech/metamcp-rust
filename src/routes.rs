@@ -238,7 +238,7 @@ async fn mcp_delete_handler() -> impl IntoResponse {
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let servers = state.gateway.list_server_statuses().await;
     let healthy_count = servers.iter().filter(|s| s.healthy).count();
-    let tools_count = state.gateway.list_cached_tools().len();
+    let tools_count = state.gateway.tools_count();
     Json(serde_json::json!({
         "status": "ok",
         "runtime": "Rust (Axum)",
@@ -454,7 +454,7 @@ async fn servers_delete_handler(
 }
 
 async fn tools_list_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.gateway.list_cached_tools())
+    Json(state.gateway.list_tools_for_servers(None).await)
 }
 
 async fn tools_toggle_handler(
@@ -629,7 +629,7 @@ async fn refresh_handler(State(state): State<AppState>) -> impl IntoResponse {
     state.gateway.refresh_all().await;
     Json(serde_json::json!({
         "success": true,
-        "toolsTotal": state.gateway.list_cached_tools().len()
+        "toolsTotal": state.gateway.tools_count()
     }))
 }
 

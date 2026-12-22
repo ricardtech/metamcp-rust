@@ -82,7 +82,7 @@ pub struct CachedTool {
     pub name: String,
     pub description: Option<String>,
     #[serde(rename = "inputSchema")]
-    pub input_schema: serde_json::Value,
+    pub input_schema: Box<serde_json::value::RawValue>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
