@@ -2,6 +2,18 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.1.2] - 21/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **1.928 linhas** de código em **10 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.html` · `1` `.vue` · `1` `.css`).
+
+### Corrigido / Adicionado
+- **Tailwind CSS v4 & Dashboard Completo (`frontend/src/style.css`, `App.vue`):**
+  - **Causa Raiz do visual quebrado:** Faltava `@import "tailwindcss";` no bundle Vite, fazendo o HTML renderizar sem folhas de estilo.
+  - **Solução:** Adicionado `src/style.css` (`@import "tailwindcss";`), `lucide-vue-next` e redesenhado o painel escuro com sidebar, cards de métricas, abas **Servidores MCP**, **Ferramentas** (busca/filtro por namespace) e **Endpoints MCP**.
+- **Login por E-mail e Senha Compatível com PostgreSQL (`POST /api/auth/login`):**
+  - Validação direta nas tabelas `users` + `accounts` (`provider_id = 'credential'`) usando `scrypt` (`N=16384, r=16, p=1`) no formato nativo do `better-auth` + sessão HMAC-SHA256 assinada com `BETTER_AUTH_SECRET`.
+
 ## [1.1.0] - 21/12/2026
 
 ### 📊 Métricas de Código

@@ -77,10 +77,17 @@ async fn main() {
         }
     });
 
+    let auth_secret = std::env::var("BETTER_AUTH_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "metamcp-rust-default-session-key".to_string());
+
     let state = AppState {
         db,
         gateway,
         auth_token,
+        auth_secret,
         public_dir: public_dir.clone(),
         started_at: Instant::now(),
     };

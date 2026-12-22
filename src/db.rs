@@ -66,6 +66,7 @@ impl DbService {
         })
     }
 
+    #[allow(dead_code)]
     pub fn open_sqlite_only(sqlite_path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = sqlite_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -159,6 +160,30 @@ impl DbService {
         rows.into_iter()
             .filter_map(|r| r.try_get::<_, String>(0).ok())
             .collect()
+    }
+
+    pub async fn find_user_credential(
+        &self,
+        email: &str,
+    ) -> Option<(String, String, String, String)> {
+        let client = self.pg_guard().await?;
+        let row = client
+            .query_opt(
+                "SELECT u.id, u.name, u.email, a.password
+                 FROM users u
+                 JOIN accounts a ON a.user_id = u.id
+                 WHERE LOWER(u.email) = LOWER($1) AND a.provider_id = 'credential' AND a.password IS NOT NULL
+                 LIMIT 1",
+                &[&email.trim()],
+            )
+            .await
+            .ok()??;
+        Some((
+            row.try_get(0).ok()?,
+            row.try_get(1).ok()?,
+            row.try_get(2).ok()?,
+            row.try_get(3).ok()?,
+        ))
     }
 
     pub async fn upsert_server(&self, srv: &McpServerConfig) -> Result<(), String> {

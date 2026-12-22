@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, StatusCode};
@@ -8,23 +8,40 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use scrypt::{scrypt, Params};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::db::DbService;
 use crate::gateway::McpGateway;
 use crate::models::{JsonRpcRequest, McpServerConfig};
+
+type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<DbService>,
     pub gateway: Arc<McpGateway>,
     pub auth_token: Option<String>,
+    pub auth_secret: String,
     pub public_dir: std::path::PathBuf,
     pub started_at: Instant,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionClaims {
+    sub: String,
+    email: String,
+    name: String,
+    exp: u64,
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -34,6 +51,54 @@ fn ct_eq(a: &str, b: &str) -> bool {
         return false;
     }
     ab.ct_eq(bb).into()
+}
+
+fn verify_better_auth_scrypt(password: &str, stored_hash: &str) -> bool {
+    let Some((salt_hex, key_hex)) = stored_hash.split_once(':') else {
+        return false;
+    };
+    let Ok(expected_key) = hex::decode(key_hex.trim()) else {
+        return false;
+    };
+    let normalized: String = password.nfkc().collect();
+    // better-auth scrypt defaults: N=16384 (log_n=14), r=16, p=1, dkLen=64
+    let Ok(params) = Params::new(14, 16, 1, expected_key.len()) else {
+        return false;
+    };
+    let mut derived = vec![0u8; expected_key.len()];
+    if scrypt(normalized.as_bytes(), salt_hex.trim().as_bytes(), &params, &mut derived).is_err() {
+        return false;
+    }
+    derived.ct_eq(&expected_key).into()
+}
+
+fn sign_session(secret: &str, claims: &SessionClaims) -> String {
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap_or_default());
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(payload.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("sess.{payload}.{sig}")
+}
+
+fn verify_session(secret: &str, token: &str) -> Option<SessionClaims> {
+    let rest = token.strip_prefix("sess.")?;
+    let (payload, sig) = rest.split_once('.')?;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(payload.as_bytes());
+    let expected_sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    if !ct_eq(sig, &expected_sig) {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: SessionClaims = serde_json::from_slice(&decoded).ok()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if claims.exp < now {
+        return None;
+    }
+    Some(claims)
 }
 
 async fn mcp_auth_middleware(
@@ -64,16 +129,72 @@ async fn mcp_auth_middleware(
             .map(|expected| ct_eq(header_tok, expected))
             .unwrap_or(false);
         let db_ok = state.gateway.is_valid_api_key(header_tok);
+        let sess_ok = verify_session(&state.auth_secret, header_tok).is_some();
 
-        if !env_ok && !db_ok {
+        if !env_ok && !db_ok && !sess_ok {
             return Err((
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Token MCP inválido ou ausente" })),
+                Json(serde_json::json!({ "error": "Sessão ou token inválido" })),
             )
                 .into_response());
         }
     }
     Ok(next.run(req).await)
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    email: String,
+    password: String,
+}
+
+async fn auth_login_handler(
+    State(state): State<AppState>,
+    Json(body): Json<LoginBody>,
+) -> impl IntoResponse {
+    if body.email.trim().is_empty() || body.password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "E-mail e senha são obrigatórios." })),
+        );
+    }
+
+    let Some((user_id, name, email, stored_hash)) =
+        state.db.find_user_credential(&body.email).await
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Usuário ou senha incorretos." })),
+        );
+    };
+
+    if !verify_better_auth_scrypt(&body.password, &stored_hash) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Usuário ou senha incorretos." })),
+        );
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let claims = SessionClaims {
+        sub: user_id,
+        email: email.clone(),
+        name: name.clone(),
+        exp: now + (7 * 86400),
+    };
+    let token = sign_session(&state.auth_secret, &claims);
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "success": true,
+            "token": token,
+            "user": { "name": name, "email": email }
+        })),
+    )
 }
 
 async fn mcp_post_handler(
@@ -222,6 +343,7 @@ pub fn build_router(state: AppState, public_dir: &Path) -> Router {
 
     Router::new()
         .route("/health", get(health_handler))
+        .route("/api/auth/login", post(auth_login_handler))
         .merge(mcp_routes)
         .nest("/api", admin_routes)
         .nest_service("/assets", ServeDir::new(assets_dir))

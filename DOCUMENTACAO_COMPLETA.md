@@ -1,7 +1,7 @@
 # 📘 Documentação Oficial Completa — MetaMCP Rust Gateway (Ecossistema Ricard Tech)
 
-> **Versão Documentada**: **`v1.1.0`**  
-> **Imagem Docker Alvo**: `alaxricard/metamcp-rust:1.1.0` (`alaxricard/metamcp-rust:latest`)  
+> **Versão Documentada**: **`v1.1.2`**  
+> **Imagem Docker Alvo**: `alaxricard/metamcp-rust:1.1.2` (`alaxricard/metamcp-rust:latest`)  
 > **Stack**: Backend **Rust** (`Axum 0.8 + Tokio + Reqwest 0.13 + tokio-postgres 0.7 / SQLite rusqlite 0.44 + subtle`) + UI Estática **Vue 3** (`frontend/`: Vite 8.4 + Tailwind CSS v4)  
 > **Última Atualização**: 21/12/2026
 
@@ -32,4 +32,4 @@
 
 - **Build Frontend**: `cd frontend && bun install && bun ./node_modules/vite/bin/vite.js build` (`463ms`)
 - **Testes Rust (no SRV01BR `/tmp`)**: `docker run --rm -v /tmp/metamcp_rust_build:/app -w /app rust:1-bookworm cargo test` (`0 warnings`, `1 passed; 0 failed`)
-- **Métricas de Código**: **1.361 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.html` · `1` `.vue`).
+- **Métricas de Código**: **1.928 linhas** de código em **10 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.html` · `1` `.vue` · `1` `.css`).
