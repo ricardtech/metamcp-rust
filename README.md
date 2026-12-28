@@ -1,4 +1,4 @@
-# MetaMCP Rust Gateway `v1.3.2`
+# MetaMCP Rust Gateway `v1.3.3`
 
 <!-- ricardtech-metrics:start -->
 <p align="center">

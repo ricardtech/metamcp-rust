@@ -238,7 +238,7 @@ impl DbService {
             client
                 .execute(
                     "INSERT INTO mcp_servers (name, type, url, bearer_token, headers, user_id)
-                     VALUES ($1, $2::mcp_server_type, $3, $4, $5::jsonb, (SELECT id FROM users LIMIT 1))
+                     VALUES ($1, $2::text::mcp_server_type, $3, $4, $5::text::jsonb, (SELECT id FROM users LIMIT 1))
                      ON CONFLICT (name, user_id) DO UPDATE
                      SET url = EXCLUDED.url,
                          type = EXCLUDED.type,
@@ -275,7 +275,7 @@ impl DbService {
                     "UPDATE mcp_servers
                      SET name = $1,
                          url = $2,
-                         type = $3::mcp_server_type,
+                         type = $3::text::mcp_server_type,
                          bearer_token = CASE
                              WHEN $4 THEN NULL
                              WHEN $5::text IS NOT NULL THEN $5::text
@@ -283,7 +283,7 @@ impl DbService {
                          END,
                          headers = CASE
                              WHEN $6 THEN '{}'::jsonb
-                             WHEN $7::text IS NOT NULL THEN $7::jsonb
+                             WHEN $7::text IS NOT NULL THEN $7::text::jsonb
                              ELSE headers
                          END
                      WHERE uuid::text = $8",

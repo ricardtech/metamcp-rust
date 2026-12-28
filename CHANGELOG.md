@@ -2,6 +2,16 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [1.3.3] - 28/12/2026
+
+### 📊 Métricas de Código
+- **Total**: **4.416 linhas** de código em **9 arquivos-fonte** (`5` `.rs` · `2` `.ts` · `1` `.vue` · `1` `.css`).
+
+### Corrigido (PostgreSQL)
+- **Serialização de Enum `mcp_server_type` e `jsonb` no `tokio-postgres` (`src/db.rs`):**
+  - **Causa Raiz:** Nas queries `upsert_server` (`$2::mcp_server_type`, `$5::jsonb`) e `update_server` (`$3::mcp_server_type`, `$7::jsonb`), o `tokio-postgres` tentava serializar `&str`/`String` diretamente como o enum customizado `mcp_server_type`, falhando ao cadastrar/editar servidores pelo painel com `error serializing parameter 1`.
+  - **Solução:** Adicionado cast explícito via `::text::mcp_server_type` e `::text::jsonb`.
+
 ## [1.3.2] - 22/12/2026
 
 ### 📊 Métricas de Código
